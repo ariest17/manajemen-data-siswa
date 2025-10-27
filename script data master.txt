@@ -1,0 +1,231 @@
+/**********************
+ * KONFIGURASI
+ **********************/
+const DRS_FILE_ID = '1qnFwwWj02l4LBS4yEgJVofYKdf5tfxD_djPdJMm7qSE';
+
+// Mapping sheet master → sheet tujuan + kolom yang di-skip
+const sheetConfigs = {
+  "Data_Siswa": {
+    target: "Data_Siswa",
+    skipCols: [2, 6, 8, 12, 30] // Status Sinkron + kolom valid
+  },
+  "Data_Orangtua": {
+    target: "Data_Orangtua",
+    skipCols: [2, 5, 17]
+  },
+  "Data_Alamat": {
+    target: "Data_Alamat",
+    skipCols: [2, 13, 24, 36]
+  },
+  "Data_Akademik": {
+    target: "Data_Akademik",
+    skipCols: [2]
+  }
+};
+
+/**********************
+ * FUNGSI LOG
+ **********************/
+function logChange(sheetName, nis, colName, oldValue, newValue, status) {
+  const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Log_Perubahan");
+  if (!logSheet) return;
+  logSheet.appendRow([
+    new Date(),
+    sheetName,
+    nis,
+    colName,
+    oldValue,
+    newValue,
+    status
+  ]);
+}
+
+/**********************
+ * FUNGSI SINKRON
+ **********************/
+function syncSheet(sheetName, selectedRowsOnly = false) {
+  const masterSS = SpreadsheetApp.getActiveSpreadsheet();
+  const masterSheet = masterSS.getSheetByName(sheetName);
+  const targetSS = SpreadsheetApp.openById(DRS_FILE_ID);
+  const targetSheet = targetSS.getSheetByName(sheetConfigs[sheetName].target);
+
+  const data = masterSheet.getDataRange().getValues();
+  const header = data[0];
+  const skipCols = sheetConfigs[sheetName].skipCols;
+  const colMap = header.map((_, idx) => !skipCols.includes(idx + 1));
+
+  let rowsToSync = [];
+
+  // Ambil baris yang akan disinkronkan
+  if (selectedRowsOnly) {
+    const sel = masterSheet.getActiveRange();
+    const selStart = sel.getRow();
+    const selEnd = selStart + sel.getNumRows() - 1;
+    for (let r = selStart; r <= selEnd; r++) {
+      if (r === 1) continue;
+      if (masterSheet.getRange(r, 2).getValue() === "Belum Sinkron") {
+        const filtered = data[r - 1].filter((_, i) => colMap[i]);
+        rowsToSync.push({ row: r, values: filtered });
+      }
+    }
+  } else {
+    for (let r = 1; r < data.length; r++) {
+      if (data[r][1] === "Belum Sinkron") {
+        const filtered = data[r].filter((_, i) => colMap[i]);
+        rowsToSync.push({ row: r + 1, values: filtered });
+      }
+    }
+  }
+
+  if (rowsToSync.length === 0) {
+    SpreadsheetApp.getUi().alert("Tidak ada data 'Belum Sinkron' di " + sheetName);
+    return;
+  }
+
+  let lastRow = targetSheet.getLastRow();
+  let targetNISList = [];
+  if (lastRow > 1) {
+    targetNISList = targetSheet.getRange(2, 2, lastRow - 1, 1).getValues().flat();
+  }
+
+  rowsToSync.forEach(r => {
+    const nis = r.values[0];
+    if (!nis) return;
+
+    if (targetNISList.length > 0) {
+      // Kalau sheet DRS sudah ada data → cek apakah NIS sudah ada
+      let targetRowIndex = targetNISList.findIndex(v => v == nis);
+
+      if (targetRowIndex >= 0) {
+        const oldValues = targetSheet.getRange(targetRowIndex + 2, 2, 1, r.values.length).getValues()[0];
+        r.values.forEach((val, idx) => {
+          if (val !== oldValues[idx]) {
+            logChange(sheetName, nis, header.filter((_, i) => colMap[i])[idx], oldValues[idx], val, "Sinkron");
+          }
+        });
+        targetSheet.getRange(targetRowIndex + 2, 2, 1, r.values.length).setValues([r.values]);
+      } else {
+        targetSheet.appendRow([""].concat(r.values));
+        logChange(sheetName, nis, "-", "-", "-", "Tambah Baru");
+      }
+    } else {
+      // Kalau sheet DRS kosong → langsung append
+      targetSheet.appendRow([""].concat(r.values));
+      logChange(sheetName, nis, "-", "-", "-", "Tambah Baru");
+    }
+
+    masterSheet.getRange(r.row, 2).setValue("Sudah Sinkron");
+  });
+
+  SpreadsheetApp.getUi().alert(`Sinkronisasi ${sheetName} selesai. ${rowsToSync.length} baris diperbarui.`);
+}
+
+function syncAll() {
+  Object.keys(sheetConfigs).forEach(name => syncSheet(name, false));
+}
+
+function syncSelected() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const name = sheet.getName();
+  if (sheetConfigs[name]) {
+    syncSheet(name, true);
+  } else {
+    SpreadsheetApp.getUi().alert("Sheet ini tidak termasuk sinkronisasi.");
+  }
+}
+
+/**********************
+ * AUTO STATUS "BELUM SINKRON" + LOG REAL-TIME
+ **********************/
+function onEdit(e) {
+  const sheet = e.range.getSheet();
+  const sheetName = sheet.getName();
+  if (!sheetConfigs[sheetName]) return;
+
+  const editedCol = e.range.getColumn();
+  const editedRow = e.range.getRow();
+  if (editedRow === 1) return;
+  if (editedCol === 2) return;
+
+  const oldValue = e.oldValue !== undefined ? e.oldValue : "";
+  const newValue = e.value !== undefined ? e.value : "";
+  const nis = sheet.getRange(editedRow, 1).getValue();
+  const colName = sheet.getRange(1, editedCol).getValue();
+
+  if (oldValue !== newValue) {
+    logChange(sheetName, nis, colName, oldValue, newValue, "Edit Manual");
+  }
+
+  sheet.getRange(editedRow, 2).setValue("Belum Sinkron");
+}
+
+/**********************
+ * MENU
+ **********************/
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu("Sinkronisasi")
+    .addItem("Sinkronkan Data Siswa", "menuSyncSiswa")
+    .addItem("Sinkronkan Data Orang Tua", "menuSyncOrangtua")
+    .addItem("Sinkronkan Data Alamat", "menuSyncAlamat")
+    .addItem("Sinkronkan Data Akademik", "menuSyncAkademik")
+    .addSeparator()
+    .addItem("Sinkron Semua 'Belum Sinkron'", "syncAll")
+    .addItem("Sinkron Baris Terpilih", "syncSelected")
+    .addToUi();
+}
+
+function menuSyncSiswa() { syncSheet("Data_Siswa"); }
+function menuSyncOrangtua() { syncSheet("Data_Orangtua"); }
+function menuSyncAlamat() { syncSheet("Data_Alamat"); }
+function menuSyncAkademik() { syncSheet("Data_Akademik"); }
+
+/**********************
+ * API UNTUK MENERIMA UPDATE DARI VERVAL
+ **********************/
+function doPost(e) {
+  try {
+    const data = JSON.parse(e.postData.contents);
+    const sheetName = data.sheetName;
+    const nis = data.nis;
+    const newValues = data.newValues;
+
+    updateFromVerval(sheetName, nis, newValues);
+
+    return ContentService.createTextOutput(
+      JSON.stringify({ status: "success", message: "Data updated" })
+    ).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (err) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ status: "error", message: err.message })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+/**********************
+ * UPDATE DARI VERVAL
+ **********************/
+function updateFromVerval(sheetName, nis, newValues) {
+  const masterSS = SpreadsheetApp.getActiveSpreadsheet();
+  const masterSheet = masterSS.getSheetByName(sheetName);
+  if (!masterSheet) throw new Error(`Sheet ${sheetName} tidak ditemukan di Data Master`);
+
+  const data = masterSheet.getDataRange().getValues();
+  const header = data[0];
+
+  // Cari baris berdasarkan NIS
+  let rowIndex = data.findIndex((row, idx) => idx > 0 && row[0] == nis);
+  if (rowIndex === -1) return;
+
+  const oldValues = data[rowIndex];
+  const colCount = Math.min(oldValues.length, newValues.length);
+
+  for (let i = 0; i < colCount; i++) {
+    if (oldValues[i] !== newValues[i]) {
+      masterSheet.getRange(rowIndex + 1, i + 1).setValue(newValues[i]);
+      logChange(sheetName, nis, header[i], oldValues[i], newValues[i], "Edit dan Sinkron dari Verval");
+    }
+  }
+  masterSheet.getRange(rowIndex + 1, 2).setValue("Sudah Sinkron");
+}
